@@ -4,7 +4,7 @@ from scipy.io import loadmat
 from math import sqrt
 import time
 import pickle
-import matplotlib.pyplot as plt
+from pathlib import Path
 
 
 def initializeWeights(n_in, n_out):
@@ -41,78 +41,66 @@ def forward_pass(training_data_i, W1, W2):
     return hidden_op_i, output
 
 
-def preprocess():
+def split_digits(mat, validation_size=1000, seed=42):
+    """Return shuffled, scaled splits with a training-only feature mask."""
+    if type(validation_size) is not int or validation_size < 1:
+        raise ValueError("validation_size must be a positive integer per digit")
+    rng = np.random.default_rng(seed)
+    train, valid, test = [], [], []
+    width = None
+    for digit in range(10):
+        blocks = []
+        for key in (f"train{digit}", f"test{digit}"):
+            pixels = np.asarray(mat.get(key))
+            if (pixels.ndim != 2 or not pixels.size or pixels.dtype.kind not in "iuf"
+                    or not np.isfinite(pixels).all() or pixels.min() < 0 or pixels.max() > 255):
+                raise ValueError(f"{key}: expected nonempty numeric pixels in [0, 255]")
+            if width is None:
+                width = pixels.shape[1]
+            if pixels.shape[1] != width:
+                raise ValueError(f"{key}: inconsistent image width")
+            blocks.append(pixels)
+        rows, held_out = blocks
+        if len(rows) <= validation_size:
+            raise ValueError(f"train{digit}: no rows left for training")
+        order = rng.permutation(len(rows))
+        valid.append(rows[order[:validation_size]])
+        train.append(rows[order[validation_size:]])
+        test.append(held_out)
 
-    mat = loadmat('mnist_all.mat')
+    def pack(parts):
+        labels = np.repeat(np.arange(10), list(map(len, parts)))
+        order = rng.permutation(len(labels))
+        return np.concatenate(parts)[order], labels[order]
 
-    temp_train = np.zeros(shape=(50000, 784))
-    temp_validation = np.zeros(shape=(10000, 784))
-    temp_test = np.zeros(shape=(10000, 784))
+    x, y = pack(train)
+    keep = np.flatnonzero(x.max(axis=0) != x.min(axis=0))
+    if not keep.size:
+        raise ValueError("All training pixels are constant")
+    v, vy = pack(valid)
+    t, ty = pack(test)
+    return x[:, keep]/255., y, v[:, keep]/255., vy, t[:, keep]/255., ty, keep.tolist()
 
-    temp_train_label = np.zeros(shape=(50000,))
-    temp_validation_label = np.zeros(shape=(10000,))
-    temp_test_label = np.zeros(shape=(10000,))
 
-    train_length = validation_length = test_length = train_label_length = validation_label_length = 0
+def preprocess(path=None, seed=42):
+    path = Path(path) if path is not None else Path(__file__).with_name("mnist_all.mat")
+    return split_digits(loadmat(str(path)), seed=seed)
 
-    i = 0
-    while i < 10:
-        index = 'train'+ str(i)
-        train_mat = mat[index]
 
-        tag_length = len(train_mat) - 1000 
+def baseline(labels, targets):
+    majority = np.bincount(labels).argmax()
+    return np.mean(targets == majority)
 
-        permutation = np.random.permutation(range(train_mat.shape[0]))
-        temp_train[train_length:train_length + tag_length] = train_mat[permutation[1000:], :]
-        train_length += tag_length
 
-        temp_train_label[train_label_length:train_label_length + tag_length] = i
-        train_label_length += tag_length
+def demo():
+    data = {}
+    for digit in range(10):
+        data[f"train{digit}"] = np.array([[digit, 0, i] for i in range(4)])
+        data[f"test{digit}"] = np.array([[digit, 255, 0]])
+    x, y, v, vy, t, ty, features = split_digits(data, 1)
+    print(f"rows {len(x)}/{len(v)}/{len(t)} | pixels {features}")
+    print(f"Validation majority baseline {baseline(y, vy):.1%}")
 
-        temp_validation[validation_length:validation_length + 1000] = train_mat[permutation[0:1000], :]
-        validation_length += 1000
-
-        temp_validation_label[validation_label_length:validation_label_length + 1000] = i
-        validation_label_length += 1000
-  
-        index = 'test'+ str(i)
-        test_mat = mat[index]
-
-        tup_length = len(test_mat)
-
-        permutation = np.random.permutation(range(test_mat.shape[0]))
-        temp_test_label[test_length:test_length + tup_length] = i
-        temp_test[test_length:test_length + tup_length] = test_mat[permutation]
-        test_length += tup_length
-        
-        i +=1
-        
-    train_data, train_label = rearrange_data(temp_train, temp_train_label) 
-    validation_data, validation_label = rearrange_data(temp_validation, temp_validation_label)
-    test_data, test_label = rearrange_data(temp_test, temp_test_label)
-    
-
-    # Feature selection
-    
-    unsplit_data  = np.concatenate((train_data, validation_data),axis=0)
-    copy_data = unsplit_data[0,:]
-    duplicate_values = np.all(unsplit_data == copy_data, axis = 0)
-    
-    used_index_values = []
-    
-    for i in range(len(duplicate_values)):
-        if duplicate_values[i]==False:
-            used_index_values.append(i)
-    
-    final = unsplit_data[:,~duplicate_values]
-
-    train_data      = final[0:train_data.shape[0],:]
-    validation_data = final[train_data.shape[0]:,:]
-    test_data = test_data[:,~duplicate_values]
-
-    print('preprocess done')
-
-    return train_data, train_label, validation_data, validation_label, test_data, test_label, used_index_values
 
 def nnObjFunction(params, *args):
     
@@ -176,78 +164,89 @@ def nnPredict(w1, w2, training_data):
 
 
 
-train_data, train_label, validation_data, validation_label, test_data, test_label, featureIndices = preprocess()
+def train():
+    np.random.seed(42)
+    train_data, train_label, validation_data, validation_label, test_data, test_label, featureIndices = preprocess()
 
-print(featureIndices)
-print('Total Indices: '+str(len(featureIndices)))
-
-
-n_input = train_data.shape[1]
-
-# set the number of nodes in hidden unit (not including bias unit)
-n_hidden = 20
-
-# set the number of nodes in output unit
-n_class = 10
-
-# initialize the weights into some random matrices
-initial_w1 = initializeWeights(n_input, n_hidden)
-initial_w2 = initializeWeights(n_hidden, n_class)
-
-# unroll 2 weight matrices into single column vector
-initialWeights = np.concatenate((initial_w1.flatten(), initial_w2.flatten()), 0)
-
-# set the regularization hyper-parameter
-lambdaval = 10
-
-args = (n_input, n_hidden, n_class, train_data, train_label, lambdaval)
-
-# Train Neural Network using fmin_cg or minimize from scipy,optimize module. Check documentation for a working example
-
-opts = {'maxiter': 50}  # Preferred value.
-
-nn_params = minimize(nnObjFunction, initialWeights, jac=True, args=args, method='CG', options=opts)
-
-# In Case you want to use fmin_cg, you may have to split the nnObjectFunction to two functions nnObjFunctionVal
-# and nnObjGradient. Check documentation for this function before you proceed.
-# nn_params, cost = fmin_cg(nnObjFunctionVal, initialWeights, nnObjGradient,args = args, maxiter = 50)
+    print(f"Validation majority baseline {baseline(train_label, validation_label):.1%}")
+    print('Total Indices: '+str(len(featureIndices)))
 
 
-# Reshape nnParams from 1D vector into w1 and w2 matrices
-w1 = nn_params.x[0:n_hidden * (n_input + 1)].reshape((n_hidden, (n_input + 1)))
-w2 = nn_params.x[(n_hidden * (n_input + 1)):].reshape((n_class, (n_hidden + 1)))
+    n_input = train_data.shape[1]
 
-# Test the computed parameters
+    # set the number of nodes in hidden unit (not including bias unit)
+    n_hidden = 20
 
-predicted_label = nnPredict(w1, w2, train_data)
+    # set the number of nodes in output unit
+    n_class = 10
 
-# find the accuracy on Training Dataset
+    # initialize the weights into some random matrices
+    initial_w1 = initializeWeights(n_input, n_hidden)
+    initial_w2 = initializeWeights(n_hidden, n_class)
 
-print('Training set Accuracy:' + str(100 * np.mean((predicted_label == train_label).astype(float))) + '%')
+    # unroll 2 weight matrices into single column vector
+    initialWeights = np.concatenate((initial_w1.flatten(), initial_w2.flatten()), 0)
 
-predicted_label = nnPredict(w1, w2, validation_data)
+    # set the regularization hyper-parameter
+    lambdaval = 10
 
-# find the accuracy on Validation Dataset
+    args = (n_input, n_hidden, n_class, train_data, train_label, lambdaval)
 
-print('Validation set Accuracy:' + str(100 * np.mean((predicted_label == validation_label).astype(float))) + '%')
+    # Train Neural Network using fmin_cg or minimize from scipy,optimize module. Check documentation for a working example
 
-predicted_label = nnPredict(w1, w2, test_data)
+    opts = {'maxiter': 50}  # Preferred value.
 
-# find the accuracy on Validation Dataset
+    nn_params = minimize(nnObjFunction, initialWeights, jac=True, args=args, method='CG', options=opts)
 
-print('Test set Accuracy:' + str(100 * np.mean((predicted_label == test_label).astype(float))) + '%')
+    # In Case you want to use fmin_cg, you may have to split the nnObjectFunction to two functions nnObjFunctionVal
+    # and nnObjGradient. Check documentation for this function before you proceed.
+    # nn_params, cost = fmin_cg(nnObjFunctionVal, initialWeights, nnObjGradient,args = args, maxiter = 50)
 
 
-details = {
-    
-            "selected features": featureIndices,
-            "n hidden": n_hidden,
-            "w1": w1,
-            "w2": w2,
-            "lambda": lambdaval
-            }
+    # Reshape nnParams from 1D vector into w1 and w2 matrices
+    w1 = nn_params.x[0:n_hidden * (n_input + 1)].reshape((n_hidden, (n_input + 1)))
+    w2 = nn_params.x[(n_hidden * (n_input + 1)):].reshape((n_class, (n_hidden + 1)))
 
-pickle.dump( details, open( "params.pickle", "wb" ) )
+    # Test the computed parameters
 
-details = pickle.load( open( "params.pickle", "rb" ) )
-print(details)
+    predicted_label = nnPredict(w1, w2, train_data)
+
+    # find the accuracy on Training Dataset
+
+    print('Training set Accuracy:' + str(100 * np.mean((predicted_label == train_label).astype(float))) + '%')
+
+    predicted_label = nnPredict(w1, w2, validation_data)
+
+    # find the accuracy on Validation Dataset
+
+    print('Validation set Accuracy:' + str(100 * np.mean((predicted_label == validation_label).astype(float))) + '%')
+
+    predicted_label = nnPredict(w1, w2, test_data)
+
+    # find the accuracy on Validation Dataset
+
+    print('Test set Accuracy:' + str(100 * np.mean((predicted_label == test_label).astype(float))) + '%')
+
+
+    details = {
+        
+                "selected features": featureIndices,
+                "n hidden": n_hidden,
+                "w1": w1,
+                "w2": w2,
+                "lambda": lambdaval
+                }
+
+    pickle.dump( details, open( "params.pickle", "wb" ) )
+
+
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description="Digit classifier")
+    parser.add_argument("--demo", action="store_true", help="check splits without training")
+    options = parser.parse_args()
+    if options.demo:
+        demo()
+    else:
+        train()
